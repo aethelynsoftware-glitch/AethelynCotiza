@@ -197,6 +197,13 @@ void writeBusiness(const QSqlDatabase &db, const Business &b) {
 void insertCustomer(const QSqlDatabase &db, const Customer &c) {
     run(db, "INSERT INTO customers(id,data) VALUES(?,?)", {c.id, pack(encode(c))});
 }
+// La restauración puede sustituir registros, pero no debe repetir números ya impresos.
+int lastNumber(const QSqlDatabase &db) {
+    return scalar(run(db, "SELECT number FROM numbering WHERE id=1")).toInt();
+}
+void advanceNumber(const QSqlDatabase &db, int id) {
+    run(db, "UPDATE numbering SET number=MAX(number,?) WHERE id=1", {id});
+}
 void insertQuote(const QSqlDatabase &db, const Quote &q) {
     run(db, "INSERT INTO quotes(id,customer,data) VALUES(?,?,?)",
         {q.id, q.customer.id, pack(encode(q, storeLogo(db, q.business.logo)))});
@@ -231,6 +238,10 @@ Store::Store(const QString &databasePath)
         } else {
             check(version == 1);
         }
+        run(db, "CREATE TABLE IF NOT EXISTS numbering(id INTEGER PRIMARY KEY CHECK(id=1),number "
+                "INTEGER NOT NULL)");
+        run(db,
+            "INSERT OR IGNORE INTO numbering(id,number) SELECT 1,COALESCE(MAX(id),0) FROM quotes");
         run(db, "CREATE TABLE IF NOT EXISTS logos(id INTEGER PRIMARY KEY, data BLOB NOT NULL)");
         tx.commit();
     } catch (...) {
@@ -296,7 +307,10 @@ Quote Store::quote(int id) const {
 int Store::createQuote(int customerId, const QList<Item> &items) {
     Transaction tx(db);
     Quote q;
-    q.id = identifier(scalar(run(db, "SELECT COALESCE(MAX(id),0)+1 FROM quotes")).toLongLong());
+    if (lastNumber(db) == MaxId)
+        throw Error("Se agotó la numeración disponible.");
+    q.id = lastNumber(db) + 1;
+    advanceNumber(db, q.id);
     q.date = QDate::currentDate();
     q.business = business();
     q.customer = decodeCustomer(
@@ -350,6 +364,7 @@ void Store::backup(const QString &fileName) const {
         b.name.isEmpty() ? QJsonValue::Null : QJsonValue(encode(b, ref(b.logo)));
     const auto bytes = pack({{"format", Format},
                              {"version", 1},
+                             {"lastNumber", lastNumber(db)},
                              {"customers", people},
                              {"business", profile},
                              {"logos", logos},
@@ -383,6 +398,8 @@ void Store::restore(const QString &fileName) {
 
     // Rebuild in one transaction. Primary and foreign keys reject repeated IDs and orphan quotes.
     Transaction tx(db);
+    if (data.contains("lastNumber"))
+        advanceNumber(db, int(integer(data["lastNumber"], MaxId)));
     run(db, "DELETE FROM quotes");
     run(db, "DELETE FROM customers");
     run(db, "DELETE FROM business");
@@ -395,6 +412,7 @@ void Store::restore(const QString &fileName) {
         check(!data["business"].isNull());
         insertQuote(db, decodeQuote(v, logos));
     }
+    advanceNumber(db, scalar(run(db, "SELECT COALESCE(MAX(id),0) FROM quotes")).toInt());
     tx.commit();
 }
 } // namespace cotiza

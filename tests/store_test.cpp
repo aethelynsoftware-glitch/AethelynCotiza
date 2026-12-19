@@ -112,6 +112,24 @@ class StoreTest : public QObject {
         QCOMPARE(restored.quote(first).business.logo, oldLogo);
     }
 
+    void restorePreservesIssuedNumbers() {
+        QTemporaryDir dir;
+        Store db(dir.filePath("local.sqlite"));
+        auto first = seed(db);
+        auto original = db.quote(first);
+        auto old = dir.filePath("anterior.cotiza");
+        auto recent = dir.filePath("reciente.cotiza");
+        db.backup(old);
+        auto second = db.createQuote(original.customer.id, original.items);
+        db.restore(old);
+        QCOMPARE(db.quotes().size(), 1);
+        db.backup(recent);
+        QCOMPARE(db.createQuote(original.customer.id, original.items), second + 1);
+        Store newMachine(dir.filePath("otra.sqlite"));
+        newMachine.restore(recent);
+        QCOMPARE(newMachine.createQuote(original.customer.id, original.items), second + 1);
+    }
+
     void emptyBackup() {
         QTemporaryDir dir;
         Store store(dir.filePath("datos.sqlite"));

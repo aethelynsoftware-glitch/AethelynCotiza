@@ -366,8 +366,8 @@ void Window::restoreCopy() {
         return;
     if (QMessageBox::question(
             this, "Restaurar copia",
-            "Se reemplazarán todos los datos actuales por los de la copia. La numeración también "
-            "volverá a la fecha de la copia. Se guardará antes una "
+            "Se reemplazarán todos los datos actuales por los de la copia. Se conservará el número "
+            "más alto emitido. Se guardará antes una "
             "copia de seguridad en la carpeta de datos. ¿Continuar?",
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
