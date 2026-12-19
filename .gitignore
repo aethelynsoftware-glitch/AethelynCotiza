@@ -9,3 +9,5 @@
 .env*
 .cache/
 *.log
+/core
+/core.*
