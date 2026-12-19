@@ -115,8 +115,12 @@ void validateBusiness(const Business &business) {
     checkText(business.contact, 140, "Contacto del negocio", false);
     if (business.logo.size() > 2 * 1024 * 1024)
         throw Error("El logo procesado supera 2 MB.");
-    if (!business.logo.isEmpty())
+    // La misma marca aparece en cada documento del historial.
+    static thread_local QByteArray lastValidated;
+    if (!business.logo.isEmpty() && business.logo != lastValidated) {
         decodeLogo(business.logo, true);
+        lastValidated = business.logo;
+    }
 }
 
 void validateCustomer(const Customer &customer) {

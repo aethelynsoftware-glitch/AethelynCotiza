@@ -2,6 +2,7 @@
 
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -28,8 +29,16 @@ QSqlQuery run(const QSqlDatabase &db, const QString &sql, const QVariantList &ar
     return query;
 }
 
+bool nextRow(QSqlQuery &query) {
+    if (query.next())
+        return true;
+    if (query.lastError().isValid())
+        throw Error("No se pudo terminar la lectura de los datos. " + query.lastError().text());
+    return false;
+}
+
 QVariant scalar(QSqlQuery query) {
-    if (!query.next())
+    if (!nextRow(query))
         throw Error("No se encontró el registro solicitado.");
     return query.value(0);
 }
@@ -66,14 +75,33 @@ void check(bool valid) {
         throw Error("Datos incompletos o incompatibles con Aethelyn Cotiza.");
 }
 
-QJsonObject encode(const Business &b) {
-    return {
-        {"name", b.name}, {"contact", b.contact}, {"logo", QString::fromLatin1(b.logo.toBase64())}};
+// Logos use positive IDs so all snapshots share the same PNG bytes. Zero means no logo.
+using Logos = QHash<int, QByteArray>;
+
+Logos loadLogos(const QSqlDatabase &db) {
+    Logos logos;
+    auto rows = run(db, "SELECT id,data FROM logos");
+    while (nextRow(rows))
+        logos.insert(rows.value(0).toInt(), rows.value(1).toByteArray());
+    return logos;
+}
+
+int storeLogo(const QSqlDatabase &db, const QByteArray &png) {
+    if (png.isEmpty())
+        return 0;
+    auto found = run(db, "SELECT id FROM logos WHERE data=?", {png});
+    if (nextRow(found))
+        return found.value(0).toInt();
+    return run(db, "INSERT INTO logos(data) VALUES(?)", {png}).lastInsertId().toInt();
+}
+
+QJsonObject encode(const Business &b, int logoId) {
+    return {{"name", b.name}, {"contact", b.contact}, {"logo", logoId}};
 }
 QJsonObject encode(const Customer &c) {
     return {{"id", c.id}, {"name", c.name}, {"contact", c.contact}};
 }
-QJsonObject encode(const Quote &q) {
+QJsonObject encode(const Quote &q, int logoId) {
     QJsonArray lines, payments;
     for (const Item &i : q.items)
         lines.append(QJsonObject{{"description", i.description},
@@ -84,7 +112,7 @@ QJsonObject encode(const Quote &q) {
         payments.append(QJsonObject{{"date", p.date.toString(Qt::ISODate)}, {"amount", p.amount}});
     return {{"id", q.id},
             {"date", q.date.toString(Qt::ISODate)},
-            {"business", encode(q.business)},
+            {"business", encode(q.business, logoId)},
             {"customer", encode(q.customer)},
             {"items", lines},
             {"accepted", q.accepted},
@@ -115,11 +143,25 @@ QDate date(const QJsonValue &value) {
     return d;
 }
 
-Business decodeBusiness(const QJsonValue &v) {
-    const auto bytes = text(v["logo"]).toLatin1();
-    const auto logo = QByteArray::fromBase64(bytes, QByteArray::AbortOnBase64DecodingErrors);
-    check(logo.toBase64() == bytes);
-    Business b{text(v["name"]), text(v["contact"]), logo};
+QByteArray decodePng(const QJsonValue &value) {
+    const auto bytes = text(value).toLatin1();
+    const auto png = QByteArray::fromBase64(bytes, QByteArray::AbortOnBase64DecodingErrors);
+    check(png.toBase64() == bytes);
+    return png;
+}
+
+Business decodeBusiness(const QJsonValue &v, const Logos &logos) {
+    const auto ref = v["logo"];
+    QByteArray png;
+    if (ref.isString()) {
+        // Earlier v1 snapshots embedded a base64 PNG per record.
+        png = decodePng(ref);
+    } else {
+        const int id = int(integer(ref, MaxId));
+        check(id == 0 || logos.contains(id));
+        png = logos.value(id);
+    }
+    Business b{text(v["name"]), text(v["contact"]), png};
     validateBusiness(b);
     return b;
 }
@@ -128,12 +170,12 @@ Customer decodeCustomer(const QJsonValue &v) {
     validateCustomer(c);
     return c;
 }
-Quote decodeQuote(const QJsonValue &v) {
+Quote decodeQuote(const QJsonValue &v, const Logos &logos) {
     check(v["items"].isArray() && v["accepted"].isBool() && v["payments"].isArray());
     Quote q;
     q.id = identifier(v["id"]);
     q.date = date(v["date"]);
-    q.business = decodeBusiness(v["business"]);
+    q.business = decodeBusiness(v["business"], logos);
     q.customer = decodeCustomer(v["customer"]);
     q.accepted = v["accepted"].toBool();
     for (const QJsonValue &line : v["items"].toArray())
@@ -148,16 +190,21 @@ Quote decodeQuote(const QJsonValue &v) {
 QJsonObject unpack(const QVariant &data) {
     return QJsonDocument::fromJson(data.toByteArray()).object();
 }
+void writeBusiness(const QSqlDatabase &db, const Business &b) {
+    run(db, "INSERT OR REPLACE INTO business(id,data) VALUES(1,?)",
+        {pack(encode(b, storeLogo(db, b.logo)))});
+}
 void insertCustomer(const QSqlDatabase &db, const Customer &c) {
     run(db, "INSERT INTO customers(id,data) VALUES(?,?)", {c.id, pack(encode(c))});
 }
 void insertQuote(const QSqlDatabase &db, const Quote &q) {
     run(db, "INSERT INTO quotes(id,customer,data) VALUES(?,?,?)",
-        {q.id, q.customer.id, pack(encode(q))});
+        {q.id, q.customer.id, pack(encode(q, storeLogo(db, q.business.logo)))});
 }
 void updateQuote(const QSqlDatabase &db, const Quote &q) {
     q.validate();
-    run(db, "UPDATE quotes SET data=? WHERE id=?", {pack(encode(q)), q.id});
+    run(db, "UPDATE quotes SET data=? WHERE id=?",
+        {pack(encode(q, storeLogo(db, q.business.logo))), q.id});
 }
 } // namespace
 
@@ -184,6 +231,7 @@ Store::Store(const QString &databasePath)
         } else {
             check(version == 1);
         }
+        run(db, "CREATE TABLE IF NOT EXISTS logos(id INTEGER PRIMARY KEY, data BLOB NOT NULL)");
         tx.commit();
     } catch (...) {
         closeConnection(db);
@@ -196,17 +244,19 @@ Store::~Store() {
 
 Business Store::business() const {
     auto query = run(db, "SELECT data FROM business");
-    return query.next() ? decodeBusiness(unpack(query.value(0))) : Business{};
+    return nextRow(query) ? decodeBusiness(unpack(query.value(0)), loadLogos(db)) : Business{};
 }
 void Store::setBusiness(const Business &b) {
     validateBusiness(b);
-    run(db, "INSERT OR REPLACE INTO business(id,data) VALUES(1,?)", {pack(encode(b))});
+    Transaction tx(db);
+    writeBusiness(db, b);
+    tx.commit();
 }
 
 QList<Customer> Store::customers() const {
     QList<Customer> result;
     auto query = run(db, "SELECT data FROM customers ORDER BY id");
-    while (query.next())
+    while (nextRow(query))
         result.append(decodeCustomer(unpack(query.value(0))));
     std::sort(result.begin(), result.end(), [](const Customer &a, const Customer &b) {
         return a.name.localeAwareCompare(b.name) < 0;
@@ -233,13 +283,15 @@ int Store::saveCustomer(const Customer &customer) {
 
 QList<Quote> Store::quotes() const {
     QList<Quote> result;
+    const auto logos = loadLogos(db);
     auto query = run(db, "SELECT data FROM quotes ORDER BY id DESC");
-    while (query.next())
-        result.append(decodeQuote(unpack(query.value(0))));
+    while (nextRow(query))
+        result.append(decodeQuote(unpack(query.value(0)), logos));
     return result;
 }
 Quote Store::quote(int id) const {
-    return decodeQuote(unpack(scalar(run(db, "SELECT data FROM quotes WHERE id=?", {id}))));
+    return decodeQuote(unpack(scalar(run(db, "SELECT data FROM quotes WHERE id=?", {id}))),
+                       loadLogos(db));
 }
 int Store::createQuote(int customerId, const QList<Item> &items) {
     Transaction tx(db);
@@ -278,18 +330,30 @@ void Store::backup(const QString &fileName) const {
                              destination.absoluteFilePath().startsWith(path + "-"))))
         throw Error("Selecciona un archivo de copia distinto de la base de datos.");
     Transaction tx(db);
-    QJsonArray people, records;
+    QJsonArray people, records, logos;
+    QHash<QByteArray, int> refs;
+    auto ref = [&](const QByteArray &png) {
+        if (png.isEmpty())
+            return 0;
+        if (!refs.contains(png)) {
+            logos.append(QString::fromLatin1(png.toBase64()));
+            refs.insert(png, int(logos.size()));
+        }
+        return refs.value(png);
+    };
     for (const auto &c : customers())
         people.append(encode(c));
     for (const auto &q : quotes())
-        records.append(encode(q));
+        records.append(encode(q, ref(q.business.logo)));
     const auto b = business();
-    const auto bytes =
-        pack({{"format", Format},
-              {"version", 1},
-              {"customers", people},
-              {"business", b.name.isEmpty() ? QJsonValue::Null : QJsonValue(encode(b))},
-              {"quotes", records}});
+    const QJsonValue profile =
+        b.name.isEmpty() ? QJsonValue::Null : QJsonValue(encode(b, ref(b.logo)));
+    const auto bytes = pack({{"format", Format},
+                             {"version", 1},
+                             {"customers", people},
+                             {"business", profile},
+                             {"logos", logos},
+                             {"quotes", records}});
     tx.commit();
     if (bytes.size() > MaxBackupSize)
         throw Error("La copia supera el máximo de 128 MiB.");
@@ -308,18 +372,28 @@ void Store::restore(const QString &fileName) {
     check(data["format"] == Format && data["version"].toInt() == 1 && data["customers"].isArray() &&
           data["quotes"].isArray());
 
+    Logos logos;
+    check(!data.contains("logos") || data["logos"].isArray());
+    for (const QJsonValue &value : data["logos"].toArray()) {
+        const auto png = decodePng(value);
+        check(!png.isEmpty());
+        validateBusiness({"Copia", {}, png});
+        logos.insert(int(logos.size() + 1), png);
+    }
+
     // Rebuild in one transaction. Primary and foreign keys reject repeated IDs and orphan quotes.
     Transaction tx(db);
     run(db, "DELETE FROM quotes");
     run(db, "DELETE FROM customers");
     run(db, "DELETE FROM business");
+    run(db, "DELETE FROM logos");
     if (!data["business"].isNull())
-        setBusiness(decodeBusiness(data["business"]));
+        writeBusiness(db, decodeBusiness(data["business"], logos));
     for (const QJsonValue &v : data["customers"].toArray())
         insertCustomer(db, decodeCustomer(v));
     for (const QJsonValue &v : data["quotes"].toArray()) {
         check(!data["business"].isNull());
-        insertQuote(db, decodeQuote(v));
+        insertQuote(db, decodeQuote(v, logos));
     }
     tx.commit();
 }

@@ -1,4 +1,6 @@
 #include "store.h"
+#include <QBuffer>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -60,6 +62,54 @@ class StoreTest : public QObject {
             QCOMPARE(store.quote(id).balance(), 18038);
             QCOMPARE(store.customers().first().name, "María Sol");
         }
+    }
+
+    void sharedLogosRoundTrip() {
+        QTemporaryDir dir;
+        Store store(dir.filePath("datos.sqlite"));
+        auto makeLogo = [](Qt::GlobalColor color) {
+            QImage image(16, 16, QImage::Format_RGB32);
+            image.fill(color);
+            QBuffer buffer;
+            buffer.open(QIODevice::WriteOnly);
+            image.save(&buffer, "PNG");
+            return buffer.data();
+        };
+        const auto oldLogo = makeLogo(Qt::red);
+        const auto currentLogo = makeLogo(Qt::blue);
+        QVERIFY(!oldLogo.isEmpty() && !currentLogo.isEmpty());
+        store.setBusiness({"Prueba", {}, oldLogo});
+        const auto customer = store.saveCustomer({0, "Ana", {}});
+        const auto first = store.createQuote(customer, {{"Taza", 2, 1000, 0}});
+        const auto second = store.createQuote(customer, {{"Taza", 3, 1000, 0}});
+        store.setBusiness({"Nueva marca", {}, currentLogo});
+        const auto last = store.createQuote(customer, {{"Taza", 4, 1000, 0}});
+        QFile file(dir.filePath("logos.cotiza"));
+        store.backup(file.fileName());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto bytes = file.readAll();
+        file.close();
+        QCOMPARE(bytes.count(oldLogo.toBase64()), 1);
+        QCOMPARE(bytes.count(currentLogo.toBase64()), 1);
+
+        Store restored(dir.filePath("nuevo.sqlite"));
+        restored.restore(file.fileName());
+        QCOMPARE(restored.business().logo, currentLogo);
+        QCOMPARE(restored.quote(first).business.logo, oldLogo);
+        QCOMPARE(restored.quote(second).business.logo, oldLogo);
+        QCOMPARE(restored.quote(last).business.logo, currentLogo);
+        const auto history = restored.quotes();
+        QCOMPARE(history.size(), 3);
+        QVERIFY(history[1].business.logo.constData() == history[2].business.logo.constData());
+
+        auto damaged = QJsonDocument::fromJson(bytes).object();
+        damaged["logos"] = QJsonArray{};
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(QJsonDocument(damaged).toJson());
+        file.close();
+        QVERIFY_THROWS_EXCEPTION(Error, restored.restore(file.fileName()));
+        QCOMPARE(restored.business().logo, currentLogo);
+        QCOMPARE(restored.quote(first).business.logo, oldLogo);
     }
 
     void emptyBackup() {
