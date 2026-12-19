@@ -1,0 +1,11 @@
+/build*/
+/.local*/
+/out/
+*.sqlite*
+*.db*
+*.pdf
+*.cotiza
+*.user
+.env*
+.cache/
+*.log
